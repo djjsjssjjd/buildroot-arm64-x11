@@ -1,0 +1,154 @@
+name: Buildroot ARM64 X11 Openbox Systemd
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/buildroot.yml'
+      - 'buildroot-config.fragment'
+      - 'kernel-display.fragment'
+
+env:
+  BUILDROOT_VERSION: '2024.11.1'
+  DEFCONFIG: qemu_aarch64_virt_defconfig
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             build-essential wget cpio unzip rsync bc             file libncurses-dev git python3             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu             ccache
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/buildroot/dl
+          key: dl-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('buildroot-config.fragment', 'kernel-display.fragment') }}
+          restore-keys: dl-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.BUILDROOT_VERSION }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.BUILDROOT_VERSION }}-
+
+      - name: Download Buildroot
+        run: |
+          mkdir -p ~/buildroot
+          cd ~/buildroot
+          if [ ! -f Makefile ]; then
+            wget -q https://buildroot.org/downloads/buildroot-${{ env.BUILDROOT_VERSION }}.tar.gz
+            tar -xzf buildroot-${{ env.BUILDROOT_VERSION }}.tar.gz --strip-components=1
+          fi
+          mkdir -p dl
+
+      - name: Apply defconfig + fragments
+        run: |
+          cd ~/buildroot
+          make ${{ env.DEFCONFIG }}
+
+          # Validate fragment symbols against actual Kconfig files
+          python3 << 'PYEOF'
+          import os, re, glob
+
+          # Collect all valid BR2_ symbols from Buildroot Kconfig files
+          valid = set()
+          for pattern in ['/home/runner/buildroot/**/Config.in', '/home/runner/buildroot/**/configs.in', '/home/runner/buildroot/**/*.kconfig']:
+              for path in glob.glob(pattern, recursive=True):
+                  try:
+                      with open(path) as f:
+                          for line in f:
+                              m = re.search(r'config\s+(BR2_[A-Za-z0-9_]+)', line)
+                              if m: valid.add(m.group(1))
+                  except: pass
+
+          # Read fragment
+          with open(os.environ['GITHUB_WORKSPACE'] + '/buildroot-config.fragment') as f:
+              lines = f.readlines()
+
+          # Read current .config
+          with open('/home/runner/buildroot/.config') as f:
+              config = f.read()
+
+          # Apply only valid symbols
+          for line in lines:
+              line = line.strip()
+              if not line or line.startswith('#'):
+                  continue
+              m = re.match(r'(BR2_[A-Za-z0-9_]+)[=\s]', line)
+              if m and m.group(1) in valid:
+                  config = re.sub(rf'^{re.escape(m.group(1))}.*\n', '', config, flags=re.M)
+                  config += line + '\n'
+                  print(f"OK: {m.group(1)}")
+              elif m:
+                  print(f"SKIP (unknown): {m.group(1)}")
+
+          with open('/home/runner/buildroot/.config', 'w') as f:
+              f.write(config)
+          PYEOF
+
+          # Copy kernel display fragment to buildroot dir
+          cp $GITHUB_WORKSPACE/kernel-display.fragment ~/buildroot/kernel-display.fragment
+
+          make olddefconfig
+
+      - name: Build
+        run: |
+          cd ~/buildroot
+          export CCACHE_DIR=$HOME/.ccache
+          export PATH="/usr/lib/ccache:$PATH"
+          make -j$(nproc) 2>&1 | tee build.log
+
+      - name: List output
+        run: ls -lah ~/buildroot/output/images/ || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-images
+          path: |
+            ~/buildroot/output/images/rootfs.*
+            ~/buildroot/output/images/Image
+            ~/buildroot/output/images/*.dtb
+          if-no-files-found: warn
+
+      - name: Upload build log
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ~/buildroot/build.log
+          if-no-files-found: ignore
+
+      - name: Package release assets
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        run: |
+          cd ~/buildroot/output/images
+          tar czf $GITHUB_WORKSPACE/buildroot-arm64-x11-systemd.tar.gz *
+
+      - name: Upload to GitHub Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: buildroot-latest
+          name: Buildroot ARM64 X11 Systemd (Latest)
+          body: |
+            Automated Buildroot build with:
+            - systemd init
+            - X11 / Xorg server
+            - Openbox window manager
+            - opkg package manager
+            - DRM/VirtIO-GPU framebuffer
+            - ARM64 QEMU Virt
+          files: buildroot-arm64-x11-systemd.tar.gz
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

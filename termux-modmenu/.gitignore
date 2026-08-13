@@ -1,0 +1,15 @@
+# Build files
+build/
+cmake-build-*/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Compiled mod
+*.geode
+
+# OS
+.DS_Store
+Thumbs.db
