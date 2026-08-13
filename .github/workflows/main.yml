@@ -1,0 +1,44 @@
+name: SSH Remote Access
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ssh-box:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Install & start SSH + tmate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmate openssh-server
+
+          # --- Local sshd (backup) ---
+          sudo mkdir -p /var/run/sshd
+          echo 'root:github123' | sudo chpasswd
+          sudo sed -i 's/#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/#*Port.*/Port 22/' /etc/ssh/sshd_config
+          sudo /usr/sbin/sshd
+          echo "Local sshd running on port 22 (root / github123)"
+
+          # --- tmate (primary access) ---
+          tmate -S /tmp/tmate.sock new-session -d
+          sleep 3
+          tmate -S /tmp/tmate.sock wait tmate-ready
+
+          echo ""
+          echo "========================================"
+          echo "  TMATE SSH COMMAND:"
+          tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}'
+          echo ""
+          echo "  TMATE WEB URL:"
+          tmate -S /tmp/tmate.sock display -p '#{tmate_web}'
+          echo "========================================"
+          echo ""
+          echo "Runner keeps alive for 6 hours max."
+          echo "Re-run this workflow to get a fresh box."
+
+      - name: Keep alive
+        run: sleep 21600
